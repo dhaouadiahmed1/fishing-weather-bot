@@ -12,8 +12,26 @@ Data comes from the free [Open-Meteo](https://open-meteo.com/) APIs
 
 GitHub Actions runs `bot.py` once a day (cron `30 5 * * *` = 05:30 UTC =
 06:30 Tunis, UTC+1 all year) and sends the message through the Telegram
-Bot API. It is daily-push only: there is no live `/weather` command,
-because GitHub Actions has no always-on server.
+Bot API. A second workflow runs `reply.py` every 10 minutes: it polls
+Telegram for new messages, so there is no always-on server — replies
+arrive within about 10 minutes of sending a location.
+
+## On-demand 3-day forecast
+
+Send the bot a location pin 📍 in Telegram, a Google Maps link
+shared from the Google Maps app (long link or `maps.app.goo.gl`
+short link — place links like Chat Mami are resolved by name),
+or coordinates as text like `37.247649, 10.069712`, and it replies
+with the 3-day forecast for that place: air min–max, wind + gusts,
+waves, sea temperature, rain chance, and a Good / Caution / Stay home
+verdict per day.
+`/start` or `/help` gets a short help text. Other messages are
+ignored. The daily 06:30 Ras Jebel message is unchanged.
+
+To turn this on, add the workflow file `.github/workflows/reply.yml`
+on the GitHub website (same as `daily.yml` — the GitHub App cannot
+write workflow files). It needs only the `TELEGRAM_BOT_TOKEN`
+secret, already added for the daily message.
 
 ## Setup (do it yourself — the token is never sent in chat)
 
@@ -71,3 +89,10 @@ python bot.py --dry-run
 ```
 
 This prints today's message instead of sending it.
+
+```bash
+python reply.py --dry-run 37.247649 10.069712
+```
+
+This prints the 3-day forecast reply for those coordinates instead
+of calling Telegram.
