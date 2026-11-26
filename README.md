@@ -12,19 +12,29 @@ Data comes from the free [Open-Meteo](https://open-meteo.com/) APIs
 
 GitHub Actions runs `bot.py` once a day (cron `30 5 * * *` = 05:30 UTC =
 06:30 Tunis, UTC+1 all year) and sends the message through the Telegram
-Bot API. A second workflow runs `reply.py` every 10 minutes: it polls
+Bot API. A second workflow runs `reply.py` every 5 minutes: it polls
 Telegram for new messages, so there is no always-on server — replies
-arrive within about 10 minutes of sending a location.
+arrive within about 5 minutes of sending a location.
 
 ## On-demand 3-day forecast
 
 Send the bot a location pin 📍 in Telegram, a Google Maps link
 shared from the Google Maps app (long link or `maps.app.goo.gl`
 short link — place links like Chat Mami are resolved by name),
-or coordinates as text like `37.247649, 10.069712`, and it replies
-with the 3-day forecast for that place: air min–max, wind + gusts,
-waves, sea temperature, rain chance, and a Good / Caution / Stay home
+a plus code like `63QQ+WJ8` (short codes are recovered against
+the place named in the message, else Ras Jebel), or coordinates
+as text like `37.247649, 10.069712`, and it replies with the
+3-day forecast for that place: air min–max, wind + gusts, waves,
+sea temperature, rain chance, and a Good / Caution / Stay home
 verdict per day.
+
+For right now instead of 3 days, send `/now` (Ras Jebel) or
+`/now <place>` — a place name, coordinates, a Google Maps link
+or a plus code — or share a Telegram live location 📍, and it
+replies with the current conditions: air temp, wind + gusts +
+direction, waves, sea temp, and a Good / Caution / Stay home
+verdict for this moment. A normal (non-live) location pin keeps
+getting the 3-day forecast.
 `/start` or `/help` gets a short help text. Other messages are
 ignored. The daily 06:30 Ras Jebel message is unchanged.
 
@@ -96,3 +106,11 @@ python reply.py --dry-run 37.247649 10.069712
 
 This prints the 3-day forecast reply for those coordinates instead
 of calling Telegram.
+
+```bash
+python reply.py --dry-run-now
+python reply.py --dry-run-now 37.233 10.111
+```
+
+This prints the right-now message (default Ras Jebel, or the given
+coordinates) instead of calling Telegram.
