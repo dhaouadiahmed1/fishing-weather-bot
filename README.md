@@ -14,7 +14,11 @@ GitHub Actions runs `bot.py` once a day (cron `30 5 * * *` = 05:30 UTC =
 06:30 Tunis, UTC+1 all year) and sends the message through the Telegram
 Bot API. A second workflow runs `reply.py` every 5 minutes: it polls
 Telegram for new messages, so there is no always-on server — replies
-arrive within about 5 minutes of sending a location.
+usually arrive within about 5 minutes of sending a location, sometimes
+a few minutes later when GitHub's timer fires late. `reply.py` answers
+messages up to 30 minutes old and remembers answered message IDs in
+`seen.json` (committed back to the repo by the workflow), so a late
+poll never causes a double reply.
 
 ## On-demand 3-day forecast
 

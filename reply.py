@@ -17,8 +17,10 @@ There is no always-on server: GitHub Actions runs this script every
   3-day forecast.
 - /start or /help gets a short help text.
 - Any other text is ignored (no reply) to avoid spam.
-- Only messages sent within the last 5 minutes are answered, so
-  repeated poll runs do not re-reply to old messages.
+- Only messages sent within the last 30 minutes are answered
+  (GitHub's cron can fire late). Answered message IDs are
+  remembered in seen.json, so repeated polls never re-reply
+  to the same message.
 
 Free Open-Meteo APIs, no key needed:
   - Forecast API  https://api.open-meteo.com/v1/forecast
@@ -47,8 +49,35 @@ import urllib.request
 from urllib.parse import quote, unquote_plus
 from datetime import date
 
-# Messages older than this (seconds) are ignored. Matches the 5-minute poll.
-FRESH_SECONDS = 5 * 60
+# Messages older than this (seconds) are ignored. GitHub's 5-minute
+# cron can fire late, so the window is generous; answered message IDs
+# are remembered in seen.json (see load_seen/save_seen) so repeated
+# polls never re-reply to the same message.
+FRESH_SECONDS = 30 * 60
+
+SEEN_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                         "seen.json")
+MAX_SEEN = 500
+
+
+def load_seen():
+    """Message IDs already answered, from seen.json (empty if missing)."""
+    try:
+        with open(SEEN_FILE, encoding="utf-8") as fh:
+            ids = json.load(fh)
+        return {int(x) for x in ids}
+    except Exception:
+        return set()
+
+
+def save_seen(seen):
+    """Persist answered message IDs, keeping only the newest ones."""
+    try:
+        ids = sorted(seen)[-MAX_SEEN:]
+        with open(SEEN_FILE, "w", encoding="utf-8") as fh:
+            json.dump(ids, fh)
+    except Exception as exc:
+        print(f"Could not save {SEEN_FILE}: {exc}", file=sys.stderr)
 
 COORD_RE = re.compile(
     r"^\s*(-?\d+(?:\.\d+)?)\s*[, ]\s*(-?\d+(?:\.\d+)?)\s*$"
@@ -1006,6 +1035,7 @@ def main() -> None:
         sys.exit("Missing TELEGRAM_BOT_TOKEN env var.")
 
     now = time.time()
+    seen = load_seen()
     for update in get_updates(token):
         message = update.get("message")
         if not message:
@@ -1015,6 +1045,8 @@ def main() -> None:
             continue
         chat_id = message["chat"]["id"]
         message_id = message["message_id"]
+        if message_id in seen:
+            continue  # already answered in an earlier poll run
         text = (message.get("text") or "").strip()
 
         location = message.get("location")
@@ -1052,14 +1084,20 @@ def main() -> None:
                             or PLUS_CODE_RE.search(text)):
                         reply = FALLBACK_TEXT
                     else:
+                        seen.add(message_id)
+                        save_seen(seen)
                         continue  # ignore other text, no reply
                 else:
                     reply = build_forecast(*coords)
         else:
+            seen.add(message_id)
+            save_seen(seen)
             continue
 
         try:
             send_reply(token, chat_id, message_id, reply)
+            seen.add(message_id)
+            save_seen(seen)
             print(f"Replied to message {message_id} in chat {chat_id}.")
         except SystemExit:
             raise
