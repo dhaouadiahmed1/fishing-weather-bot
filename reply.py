@@ -2,7 +2,7 @@
 """On-demand 3-day forecast replies for the fishing weather bot.
 
 There is no always-on server: GitHub Actions runs this script every
-10 minutes and it polls Telegram getUpdates for new messages.
+5 minutes and it polls Telegram getUpdates for new messages.
 
 - A message with a Telegram location pin, a Google Maps link
   (long link or maps.app.goo.gl short link, shared from the
@@ -17,7 +17,7 @@ There is no always-on server: GitHub Actions runs this script every
   3-day forecast.
 - /start or /help gets a short help text.
 - Any other text is ignored (no reply) to avoid spam.
-- Only messages sent within the last 10 minutes are answered, so
+- Only messages sent within the last 5 minutes are answered, so
   repeated poll runs do not re-reply to old messages.
 
 Free Open-Meteo APIs, no key needed:
