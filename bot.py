@@ -33,14 +33,14 @@ FORECAST_URL = (
     "https://api.open-meteo.com/v1/forecast"
     f"?latitude={LAT}&longitude={LON}"
     "&hourly=temperature_2m,wind_speed_10m,wind_gusts_10m,wind_direction_10m"
-    "&forecast_days=1"
+    "&forecast_days=6"
     f"&timezone={TIMEZONE}"
 )
 MARINE_URL = (
     "https://marine-api.open-meteo.com/v1/marine"
     f"?latitude={LAT}&longitude={LON}"
     "&hourly=wave_height,sea_surface_temperature"
-    "&forecast_days=1"
+    "&forecast_days=6"
     f"&timezone={TIMEZONE}"
 )
 
@@ -56,6 +56,40 @@ def compass(deg: float) -> str:
     return dirs[int((deg + 22.5) % 360 // 45)]
 
 
+def morning_avg(times, values, day_str):
+    """Morning (05:00-12:00) average of one hourly series for one day."""
+    idx = [i for i, t in enumerate(times)
+           if t[:10] == day_str and 5 <= int(t[11:13]) <= 12]
+    vals = [values[i] for i in idx if values[i] is not None]
+    return sum(vals) / len(vals) if vals else None
+
+
+def short_verdict(avg_wind, avg_wave):
+    """One-line verdict for a morning window — same thresholds as
+    reply.py's verdict()."""
+    if avg_wind is None or avg_wave is None:
+        return "❓ No data"
+    if avg_wind < 20 and avg_wave < 0.8:
+        return "✅ Good"
+    if avg_wind < 35 and avg_wave < 1.5:
+        return "⚠️ Caution"
+    return "🛑 Stay home"
+
+
+def is_good_morning(avg_wind, avg_wave):
+    """True when a morning window meets the Good thresholds."""
+    return (avg_wind is not None and avg_wave is not None
+            and avg_wind < 20 and avg_wave < 0.8)
+
+
+LONG_VERDICT = {
+    "✅ Good": "✅ Good to go",
+    "⚠️ Caution": "⚠️ Caution — wind / waves picking up",
+    "🛑 Stay home": "🛑 Stay home — too windy / rough",
+    "❓ No data": "❓ No data",
+}
+
+
 def build_message() -> str:
     forecast = fetch_json(FORECAST_URL)
     marine = fetch_json(MARINE_URL)
@@ -65,25 +99,26 @@ def build_message() -> str:
     wind = forecast["hourly"]["wind_speed_10m"]
     gust = forecast["hourly"]["wind_gusts_10m"]
     wdir = forecast["hourly"]["wind_direction_10m"]
+    m_hours = marine["hourly"]["time"]
     wave = marine["hourly"]["wave_height"]
     sea = marine["hourly"]["sea_surface_temperature"]
 
     today = date.fromisoformat(hours[0][:10])
+    today_str = hours[0][:10]
     day = today.strftime("%A %d %B %Y")
 
-    # Morning hours 05:00-12:00 for the fishing window.
-    morning = [i for i, t in enumerate(hours) if 5 <= int(t[11:13]) <= 12]
+    # Morning hours 05:00-12:00 for the fishing window (today only).
+    morning = [i for i, t in enumerate(hours)
+               if t[:10] == today_str and 5 <= int(t[11:13]) <= 12]
 
-    def morning_avg(values):
-        vals = [v for v in (values[i] for i in morning) if v is not None]
-        return sum(vals) / len(vals) if vals else None
-
-    avg_wind = morning_avg(wind)
+    avg_wind = morning_avg(hours, wind, today_str)
     max_gust = max(gust[i] for i in morning if gust[i] is not None)
-    avg_wave = morning_avg(wave)
-    avg_sea = morning_avg(sea)
-    min_temp = min(v for v in temp if v is not None)
-    max_temp = max(v for v in temp if v is not None)
+    avg_wave = morning_avg(m_hours, wave, today_str)
+    avg_sea = morning_avg(m_hours, sea, today_str)
+    today_temp = [temp[i] for i, t in enumerate(hours)
+                  if t[:10] == today_str and temp[i] is not None]
+    min_temp = min(today_temp)
+    max_temp = max(today_temp)
 
     # Best 3 morning hours: lowest wind, then lowest waves.
     ranked = sorted(morning, key=lambda i: (wind[i] or 999, wave[i] or 999))
@@ -91,15 +126,7 @@ def build_message() -> str:
     best_str = ", ".join(f"{hours[i][11:16]}" for i in best)
 
     # Verdict from morning wind + waves.
-    if avg_wind is not None and avg_wave is not None:
-        if avg_wind < 20 and avg_wave < 0.8:
-            verdict = "✅ Good to go"
-        elif avg_wind < 35 and avg_wave < 1.5:
-            verdict = "⚠️ Caution — wind / waves picking up"
-        else:
-            verdict = "🛑 Stay home — too windy / rough"
-    else:
-        verdict = "❓ No data"
+    verdict = LONG_VERDICT[short_verdict(avg_wind, avg_wave)]
 
     wind_dir = compass(wdir[morning[0]]) if morning else "?"
 
@@ -115,6 +142,22 @@ def build_message() -> str:
         "",
         verdict,
     ]
+
+    # Coming up: the next 5 days' morning windows, same thresholds.
+    all_days = sorted({t[:10] for t in hours})
+    lines += ["", "📅 Coming up"]
+    any_good = False
+    for day_str in all_days[1:6]:
+        w = morning_avg(hours, wind, day_str)
+        v = morning_avg(m_hours, wave, day_str)
+        day_verdict = short_verdict(w, v)
+        if day_verdict == "✅ Good":
+            any_good = True
+        label = date.fromisoformat(day_str).strftime("%a %d %b")
+        lines.append(f"{label}: {day_verdict}")
+    if not any_good:
+        lines.append("No good morning in the next 5 days — check back tomorrow.")
+
     return "\n".join(lines)
 
 

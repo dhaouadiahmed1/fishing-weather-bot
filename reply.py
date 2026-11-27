@@ -21,6 +21,9 @@ There is no always-on server: GitHub Actions runs this script every
   (GitHub's cron can fire late). Answered message IDs are
   remembered in seen.json, so repeated polls never re-reply
   to the same message.
+- poll.py (the always-on VPS runner, see README) dispatches each
+  incoming message through handle_message() instead of this
+  polling loop, so replies arrive in seconds.
 
 Free Open-Meteo APIs, no key needed:
   - Forecast API  https://api.open-meteo.com/v1/forecast
@@ -46,7 +49,7 @@ import re
 import sys
 import time
 import urllib.request
-from urllib.parse import quote, unquote_plus
+from urllib.parse import quote, unquote_plus, urlencode
 from datetime import date
 
 # Messages older than this (seconds) are ignored. GitHub's 5-minute
@@ -836,19 +839,96 @@ def verdict(avg_wind, avg_wave) -> str:
     return "🛑 Stay home"
 
 
+# --- Moon phase (same math as Pêche Débutant's Solunar.kt) ---
+SYNODIC_MONTH = 29.530588853
+NEW_MOON_JD = 2451550.1  # 2000-01-06 18:14 UTC
+
+
+def moon_phase(day: date):
+    """Return (phase name, illumination %) for a date.
+
+    Age in days since the new moon of 2000-01-06, from the Julian
+    day at noon UT; illumination from the phase angle. Names and
+    boundaries match Pêche Débutant's Solunar.
+    """
+    jd_noon = day.toordinal() + 1721425.0  # Julian day at noon UT
+    age = (jd_noon - NEW_MOON_JD) % SYNODIC_MONTH
+    illum = int((1.0 - math.cos(2.0 * math.pi * age / SYNODIC_MONTH))
+                / 2.0 * 100)
+    illum = max(0, min(100, illum))
+    if age < 1.84 or age >= 27.68:
+        name = "New moon"
+    elif age < 5.53:
+        name = "Waxing crescent"
+    elif age < 9.22:
+        name = "First quarter"
+    elif age < 12.91:
+        name = "Waxing gibbous"
+    elif age < 16.61:
+        name = "Full moon"
+    elif age < 20.30:
+        name = "Waning gibbous"
+    elif age < 23.99:
+        name = "Last quarter"
+    else:
+        name = "Waning crescent"
+    return name, illum
+
+
+def find_tides(times, levels, day_str):
+    """High/low tide events for one day: local maxima/minima of the
+    hourly sea_level_height_msl curve (same rule as Pêche
+    Débutant's MeteoScreen: high if now > prev and now >= next,
+    low if now < prev and now <= next — a flat run counts once, at
+    its first hour). Returns [(hh:mm, height_m, "High"/"Low"), ...].
+    Empty list when the data is missing.
+    """
+    events = []
+    if not times or not levels:
+        return events
+    for i in range(1, len(levels) - 1):
+        if not times[i].startswith(day_str):
+            continue
+        prev, now, nxt = levels[i - 1], levels[i], levels[i + 1]
+        if prev is None or now is None or nxt is None:
+            continue
+        if now > prev and now >= nxt:
+            events.append((times[i][11:16], now, "High"))
+        elif now < prev and now <= nxt:
+            events.append((times[i][11:16], now, "Low"))
+    return events
+
+
+def hourly_strip(hours, wind, wave, day_str):
+    """Day-1 strip: wind + waves at 06, 09, 12, 15, 18h, e.g.
+    "🕐 06h 💨12 🌊0.5 · 09h 💨14 🌊0.6". None when no data."""
+    parts = []
+    for hour in (6, 9, 12, 15, 18):
+        want = f"{day_str}T{hour:02d}:00"
+        idx = next((i for i, t in enumerate(hours) if t == want), None)
+        if idx is None:
+            continue
+        w, v = wind[idx], wave[idx]
+        if w is None or v is None:
+            continue
+        parts.append(f"{hour:02d}h 💨{w:.0f} 🌊{v:.1f}")
+    return "🕐 " + " · ".join(parts) if parts else None
+
+
 def build_forecast(lat: float, lon: float) -> str:
     forecast = fetch_json(
         "https://api.open-meteo.com/v1/forecast"
         f"?latitude={lat}&longitude={lon}"
         "&hourly=temperature_2m,wind_speed_10m,wind_gusts_10m"
         "&daily=temperature_2m_max,temperature_2m_min,"
-        "precipitation_probability_max"
+        "precipitation_probability_max,sunrise,sunset"
         "&forecast_days=3&timezone=auto"
     )
     marine = fetch_json(
         "https://marine-api.open-meteo.com/v1/marine"
         f"?latitude={lat}&longitude={lon}"
-        "&hourly=wave_height,sea_surface_temperature"
+        "&hourly=wave_height,sea_surface_temperature,"
+        "sea_level_height_msl"
         "&forecast_days=3&timezone=auto"
     )
 
@@ -857,10 +937,14 @@ def build_forecast(lat: float, lon: float) -> str:
     gust = forecast["hourly"]["wind_gusts_10m"]
     wave = marine["hourly"]["wave_height"]
     sea = marine["hourly"]["sea_surface_temperature"]
+    m_hours = marine["hourly"]["time"]
+    sea_level = marine["hourly"].get("sea_level_height_msl") or []
     days = forecast["daily"]["time"]
     t_max = forecast["daily"]["temperature_2m_max"]
     t_min = forecast["daily"]["temperature_2m_min"]
     rain = forecast["daily"]["precipitation_probability_max"]
+    sunrise = forecast["daily"].get("sunrise") or []
+    sunset = forecast["daily"].get("sunset") or []
 
     def day_avg(values, day_str):
         vals = [
@@ -899,8 +983,26 @@ def build_forecast(lat: float, lon: float) -> str:
             f"🌧️ Rain chance: {rain_pct:.0f}%"
             if rain_pct is not None
             else "🌧️ Rain chance: n/a",
-            verdict(avg_wind, avg_wave),
         ]
+        # Tides: local extrema of the hourly sea-level curve.
+        tides = find_tides(m_hours, sea_level, day_str)
+        if tides:
+            lines.append("🌊 " + " · ".join(
+                f"{kind} {hhmm} ({h:.1f} m)" for hhmm, h, kind in tides))
+        # Sunrise/sunset + moon phase, one compact line.
+        name, illum = moon_phase(date.fromisoformat(day_str))
+        moon = f"🌙 {name} {illum}%"
+        if i < len(sunrise) and i < len(sunset) and sunrise[i] and sunset[i]:
+            lines.append(
+                f"☀️ {sunrise[i][11:16]}–{sunset[i][11:16]} · {moon}")
+        else:
+            lines.append(moon)
+        # Day 1 only: wind + waves at 06/09/12/15/18h.
+        if i == 0:
+            strip = hourly_strip(hours, wind, wave, day_str)
+            if strip:
+                lines.append(strip)
+        lines.append(verdict(avg_wind, avg_wave))
     return "\n".join(lines)
 
 
@@ -979,8 +1081,22 @@ def build_now(lat: float, lon: float, label=None) -> str:
     return "\n".join(lines)
 
 
-def get_updates(token: str) -> list:
+def get_updates(token: str, offset=None, timeout=0) -> list:
+    """Fetch pending Telegram updates.
+
+    offset: only return updates with update_id >= offset (acknowledges
+    everything before it). timeout: long-poll seconds (0 = return
+    immediately). Called with no extra args by main() (GitHub Actions
+    polling) and with offset + timeout by poll.py (long polling).
+    """
+    params = {}
+    if offset is not None:
+        params["offset"] = offset
+    if timeout:
+        params["timeout"] = timeout
     url = f"https://api.telegram.org/bot{token}/getUpdates"
+    if params:
+        url += "?" + urlencode(params)
     result = fetch_json(url)
     if not result.get("ok"):
         sys.exit(f"Telegram getUpdates failed: {result}")
@@ -999,6 +1115,92 @@ def send_reply(token: str, chat_id, message_id: int, text: str) -> None:
     )
     if not result.get("ok"):
         sys.exit(f"Telegram send failed: {result}")
+
+
+def handle_message(token: str, message: dict, seen=None, now=None) -> bool:
+    """Handle one Telegram message, replying if it asks for weather.
+
+    Returns True if a reply was sent, False otherwise (ignored text,
+    stale message, already answered, or send failed). `seen` is the
+    set of already answered message IDs — loaded from seen.json when
+    None — and is updated and saved in place. `now` is the current
+    epoch time (time.time() when None).
+
+    This is the dispatch logic main() used to run inline; poll.py
+    (the always-on VPS runner) calls it once per incoming message.
+    """
+    if seen is None:
+        seen = load_seen()
+    if now is None:
+        now = time.time()
+    if not message:
+        return False
+    # Only fresh messages: repeated polls must not re-reply.
+    if now - message.get("date", 0) > FRESH_SECONDS:
+        return False
+    chat_id = message["chat"]["id"]
+    message_id = message["message_id"]
+    if message_id in seen:
+        return False  # already answered in an earlier poll run
+    text = (message.get("text") or "").strip()
+
+    location = message.get("location")
+    if location:
+        lat, lon = location["latitude"], location["longitude"]
+        if location.get("live_period"):
+            reply = build_now(lat, lon)
+        else:
+            reply = build_forecast(lat, lon)
+    elif text:
+        first = text.split()[0]
+        command = first.split("@")[0].lower()
+        rest = text[len(first):].strip()
+        if command in ("/start", "/help"):
+            reply = HELP_TEXT
+        elif command == "/now":
+            if not rest:
+                reply = build_now(
+                    RAS_JEBEL_LAT, RAS_JEBEL_LON, "Ras Jebel, Bizerte"
+                )
+            else:
+                coords = extract_coordinates(rest)
+                if coords is None:
+                    coords = geocode_place(rest)
+                if coords is None:
+                    reply = FALLBACK_TEXT
+                else:
+                    reply = build_now(*coords)
+        else:
+            coords = extract_coordinates(text)
+            if coords is None:
+                if ("maps.app.goo.gl" in text
+                        or "google.com/maps" in text
+                        or "maps.google." in text
+                        or PLUS_CODE_RE.search(text)):
+                    reply = FALLBACK_TEXT
+                else:
+                    seen.add(message_id)
+                    save_seen(seen)
+                    return False  # ignore other text, no reply
+            else:
+                reply = build_forecast(*coords)
+    else:
+        seen.add(message_id)
+        save_seen(seen)
+        return False
+
+    try:
+        send_reply(token, chat_id, message_id, reply)
+        seen.add(message_id)
+        save_seen(seen)
+        print(f"Replied to message {message_id} in chat {chat_id}.")
+        return True
+    except SystemExit:
+        raise
+    except Exception as exc:  # keep polling the rest
+        print(f"Failed to reply to message {message_id}: {exc}",
+              file=sys.stderr)
+        return False
 
 
 def main() -> None:
@@ -1037,73 +1239,7 @@ def main() -> None:
     now = time.time()
     seen = load_seen()
     for update in get_updates(token):
-        message = update.get("message")
-        if not message:
-            continue
-        # Only fresh messages: repeated polls must not re-reply.
-        if now - message.get("date", 0) > FRESH_SECONDS:
-            continue
-        chat_id = message["chat"]["id"]
-        message_id = message["message_id"]
-        if message_id in seen:
-            continue  # already answered in an earlier poll run
-        text = (message.get("text") or "").strip()
-
-        location = message.get("location")
-        if location:
-            lat, lon = location["latitude"], location["longitude"]
-            if location.get("live_period"):
-                reply = build_now(lat, lon)
-            else:
-                reply = build_forecast(lat, lon)
-        elif text:
-            first = text.split()[0]
-            command = first.split("@")[0].lower()
-            rest = text[len(first):].strip()
-            if command in ("/start", "/help"):
-                reply = HELP_TEXT
-            elif command == "/now":
-                if not rest:
-                    reply = build_now(
-                        RAS_JEBEL_LAT, RAS_JEBEL_LON, "Ras Jebel, Bizerte"
-                    )
-                else:
-                    coords = extract_coordinates(rest)
-                    if coords is None:
-                        coords = geocode_place(rest)
-                    if coords is None:
-                        reply = FALLBACK_TEXT
-                    else:
-                        reply = build_now(*coords)
-            else:
-                coords = extract_coordinates(text)
-                if coords is None:
-                    if ("maps.app.goo.gl" in text
-                            or "google.com/maps" in text
-                            or "maps.google." in text
-                            or PLUS_CODE_RE.search(text)):
-                        reply = FALLBACK_TEXT
-                    else:
-                        seen.add(message_id)
-                        save_seen(seen)
-                        continue  # ignore other text, no reply
-                else:
-                    reply = build_forecast(*coords)
-        else:
-            seen.add(message_id)
-            save_seen(seen)
-            continue
-
-        try:
-            send_reply(token, chat_id, message_id, reply)
-            seen.add(message_id)
-            save_seen(seen)
-            print(f"Replied to message {message_id} in chat {chat_id}.")
-        except SystemExit:
-            raise
-        except Exception as exc:  # keep polling the rest
-            print(f"Failed to reply to message {message_id}: {exc}",
-                  file=sys.stderr)
+        handle_message(token, update.get("message"), seen=seen, now=now)
 
 
 if __name__ == "__main__":
